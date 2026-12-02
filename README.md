@@ -19,6 +19,6 @@ Switches (all unset = vendor behavior):
 | Variable | Meaning |
 |---|---|
 | `VLLM_HCU_FUSE_A=1` | enable A |
-| `VLLM_HCU_FUSE_A_QUANT=2` | A all-gathers fp8 + scale, router on this rank's rows (0 = bf16 all-gather) |
 | `VLLM_HCU_FUSE_B=1` | enable B |
 | `VLLM_HCU_FUSE_A_KERNEL` | path of FlagTree `10-intra-node-rs-norm-ag.py` |
+| `RS_NORM_AG_MODE` | `ring` or `twoshot`, read by the kernel's `RingComm`; unset = the platform default |

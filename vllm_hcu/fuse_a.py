@@ -17,10 +17,7 @@ logger = init_logger(__name__)
 ENABLED = os.environ.get("VLLM_HCU_FUSE_A", "0") == "1"
 KERNEL_PATH = os.environ.get("VLLM_HCU_FUSE_A_KERNEL", "/root/fuse-a/10-intra-node-rs-norm-ag.py")
 FUSE_B = os.environ.get("VLLM_HCU_FUSE_B", "0") == "1"
-GATHER_RESIDUAL = os.environ.get("VLLM_HCU_FUSE_A_GATHER_RESIDUAL", "0" if FUSE_B else "1") == "1"
-FINAL = os.environ.get("VLLM_HCU_FUSE_A_FINAL", "1") == "1"
-
-QUANT = int(os.environ.get("VLLM_HCU_FUSE_A_QUANT", "0"))
+GATHER_RESIDUAL = not FUSE_B  # B reads only this rank's rows of residual; without B the next layer needs all rows
 
 _comm = None
 _op = None
@@ -41,7 +38,7 @@ def use_for_layer(vllm_config, config, layer_idx: int) -> bool:
 
 
 def use_for_final(vllm_config, config, layer_idx: int) -> bool:
-    return (FINAL and use_for_layer(vllm_config, config, layer_idx) and layer_idx == config.num_hidden_layers - 1
+    return (use_for_layer(vllm_config, config, layer_idx) and layer_idx == config.num_hidden_layers - 1
             and get_pp_group().world_size == 1)
 
 
@@ -67,9 +64,8 @@ def init(vllm_config, hidden_size: int, dtype: torch.dtype):
     _comm = mod.RingComm(pb, peer="ipc", platform="hcu", cuda_graph=not vllm_config.model_config.enforce_eager)
     _op = mod.fused_rs_add_rms_norm_ag(_comm, max_tokens, hidden_size, dtype)
     _mod, _max_tokens, _dtype = mod, max_tokens, dtype
-    logger.info("fuse A: RingComm %.0f MiB, max_tokens=%d, cuda_graph=%s, gather residual=%s, final=%s, "
-                "quant=%d, fuse B=%s", _comm.buf.numel() / 2**20, max_tokens, _comm.cuda_graph, GATHER_RESIDUAL, FINAL,
-                QUANT, FUSE_B)
+    logger.info("fuse A: RingComm %.0f MiB, max_tokens=%d, cuda_graph=%s, fuse B=%s", _comm.buf.numel() / 2**20,
+                max_tokens, _comm.cuda_graph, FUSE_B)
 
 
 def _native(x, residual, weight, eps):
@@ -95,39 +91,10 @@ def _rs_norm_ag(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, e
         return _native(x, residual, weight, eps)
     b, e = _comm.row_range(T)
     out = torch.empty_like(x)
-    dbg = _debug_calls()
-    if dbg:
-        _dbg(f"call T={T} rows=[{b},{e}) x={_desc(x)} residual={_desc(residual)} weight={_desc(weight)} "
-             f"out={_desc(out)} buf=0x{_comm.buf.data_ptr():x}+{_comm.buf.numel()} peers={_comm.peers.tolist()}")
     _op(x.contiguous(), residual[b:e], weight, eps, out=out, gather=True)
-    if dbg:
-        torch.cuda.synchronize()
-        _dbg(f"kernel ok, wait timeouts={_comm.errors()}")
     if GATHER_RESIDUAL and gather_residual:
         _gather_residual(residual, b, e)
-        if dbg:
-            torch.cuda.synchronize()
-            _dbg("gather residual ok")
     return out
-
-
-_DEBUG_LEFT = int(os.environ.get("VLLM_HCU_FUSE_A_DEBUG", "0"))
-
-
-def _debug_calls():
-    global _DEBUG_LEFT
-    if _DEBUG_LEFT <= 0:
-        return False
-    _DEBUG_LEFT -= 1
-    return True
-
-
-def _desc(t):
-    return f"{tuple(t.shape)}/{tuple(t.stride())}/{t.dtype}/0x{t.data_ptr():x}"
-
-
-def _dbg(msg):
-    logger.warning("fuse A debug rank%d: %s", _comm.rank, msg)
 
 
 def _rs_norm_ag_fake(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
@@ -150,27 +117,6 @@ def _quant(x):
 
 def _fused(T, residual):
     return _op is not None
-
-
-def _rs_norm_ag_quant(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor,
-                      eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    out = _rs_norm_ag(x, residual, weight, eps, True)
-    q, s = _quant(out)
-    return out, q, s
-
-
-def _rs_norm_ag_quant_fake(x, residual, weight, eps):
-    T, H = x.shape
-    return (torch.empty_like(x), x.new_empty((T, H), dtype=torch.float8_e4m3fn),
-            x.new_empty((T, 1), dtype=torch.float32))
-
-
-direct_register_custom_op(
-    op_name="hcu_fuse_a_rs_norm_ag_quant",
-    op_func=_rs_norm_ag_quant,
-    mutates_args=["residual"],
-    fake_impl=_rs_norm_ag_quant_fake,
-)
 
 
 def register_moe(layer_idx: int, moe):
@@ -213,7 +159,7 @@ def _rs_norm_quant_route(x: torch.Tensor, residual: torch.Tensor, weight: torch.
         return q, s, tw, ti
     b, e = _comm.row_range(T)
     y, q, s = _op(x.contiguous(), residual[b:e], weight, eps, out=x.new_empty((e - b, x.shape[1])),
-                  quant=_op.QUANT_FP8_AG)
+                  quant=True)
     tw, ti = _route(moe, y)
     tw, ti = _gather_rows([tw, ti], T)
     if GATHER_RESIDUAL:
@@ -238,20 +184,13 @@ direct_register_custom_op(
 
 def post_attention(layer, hidden_states, residual):
     norm = layer.post_attention_layernorm
-    if QUANT == 1:
-        y, q, s = torch.ops.vllm.hcu_fuse_a_rs_norm_ag_quant(hidden_states, residual, norm.weight,
-                                                               norm.variance_epsilon)
-        return layer.mlp(y, quanted=(q, s))
-    if QUANT == 2:
-        q, s, tw, ti = torch.ops.vllm.hcu_fuse_a_rs_norm_quant_route(hidden_states, residual, norm.weight,
-                                                                       norm.variance_epsilon, layer.layer_idx)
-        return layer.mlp(torch.empty_like(hidden_states), quanted=(q, s), topk=(tw, ti))
-    y = torch.ops.vllm.hcu_fuse_a_rs_norm_ag(hidden_states, residual, norm.weight, norm.variance_epsilon, True)
-    return layer.mlp(y)
+    q, s, tw, ti = torch.ops.vllm.hcu_fuse_a_rs_norm_quant_route(hidden_states, residual, norm.weight,
+                                                                   norm.variance_epsilon, layer.layer_idx)
+    return layer.mlp(torch.empty_like(hidden_states), quanted=(q, s), topk=(tw, ti))
 
 
 def moe_gate(vllm_config, config, layer_idx: int, gate):
-    return None if QUANT == 2 and use_for_layer(vllm_config, config, layer_idx) else gate
+    return None if use_for_layer(vllm_config, config, layer_idx) else gate
 
 
 def moe_experts_kwargs(quanted, topk):
